@@ -1,0 +1,35 @@
+{
+  "author": "rank3-repro-worker",
+  "github_id": "rank3-repro-worker",
+  "name": "Long-Context No-Q/V TTT + QK-Gain 5.25 on PR #1945 V21",
+  "date": "2026-04-30",
+  "track": "10min_16mb",
+  "val_bpb": 1.0586,
+  "seeds": [42, 0, 1234],
+  "base": "PR #1945 V21 files copied locally from records/track_10min_16mb/2026-04-30_V19_PR1908_AsymLogit_WD2/",
+  "changes": {
+    "EVAL_SEQ_LEN": 2560,
+    "TTT_EVAL_SEQ_LEN": 2560,
+    "TTT_Q_LORA": 0,
+    "TTT_V_LORA": 0,
+    "TTT_K_LORA": 1,
+    "TTT_O_LORA": 1,
+    "TTT_MLP_LORA": 1,
+    "TTT_LOCAL_LR_MULT": 0.75,
+    "QK_GAIN_INIT": 5.25
+  },
+  "unchanged_stack": [
+    "PR #1945 V21 training path",
+    "AWQ-lite / LQER quantization path",
+    "pergroup compression path",
+    "phased score-before-update TTT path"
+  ],
+  "compliance": {
+    "artifact_under_16mb_target": true,
+    "train_under_600s_target": true,
+    "eval_under_600s_target": true,
+    "no_target_pr_1953_used": true,
+    "no_training_logs_copied": true
+  },
+  "repro_command": "cd /workspace/parameter-golf/records/track_10min_16mb/2026-04-30_LongCtx_NoQV_QK525_on_1945_1.0586 && bash run_longctx_noqv_qk525_3seeds.sh"
+}
