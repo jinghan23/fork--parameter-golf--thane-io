@@ -1,0 +1,47 @@
+{
+  "track": "track_10min_16mb",
+  "name": "2026-05-01_SP8192_PR2130Base_Calib32",
+  "summary": "PR #2130 base + Calib32 Token-only n-gram + AsymLogit stack",
+  "base": {
+    "source": "current worktree SUBMISSION_FINAL for PR #2130",
+    "copied_core_files": [
+      "train_gpt.py",
+      "lossless_caps.py",
+      "online_ngram_tilt.py",
+      "online_ngram_state.c",
+      "prepare_caseops_data.py",
+      "tokenizers/fineweb_8192_bpe_lossless_caps_caseops_v1_reserved.model"
+    ],
+    "training_logs_copied": false
+  },
+  "main_change": {
+    "knob": "GPTQ_CALIBRATION_BATCHES",
+    "from": 16,
+    "to": 32,
+    "intent": "Use more GPTQ Hessian calibration batches to reduce quantization error."
+  },
+  "inherited_stack": [
+    "SP8192 CaseOps",
+    "BOS-fixed SmearGate",
+    "SparseAttnGate",
+    "LQER",
+    "AsymLogit",
+    "token-only n-gram tilt",
+    "per-group compression",
+    "score-first TTT"
+  ],
+  "key_env": {
+    "GPTQ_CALIBRATION_BATCHES": 32,
+    "GPTQ_RESERVE_SECONDS": 0.5,
+    "ASYM_LOGIT_RESCALE": 1,
+    "NGRAM_TILT_ENABLED": 1,
+    "NGRAM_HINT_PRECOMPUTE_OUTSIDE": 0,
+    "COMPRESSOR": "pergroup",
+    "PHASED_TTT_NUM_PHASES": 1
+  },
+  "status": {
+    "local_implementation": true,
+    "full_training_run": false,
+    "notes": "No target PR #2135 content was used. This record is built from the current worktree's PR #2130 SUBMISSION_FINAL files."
+  }
+}
