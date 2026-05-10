@@ -1,0 +1,30 @@
+{
+  "author": "rank4 reproduction worker",
+  "name": "AWQ-Lite GPTQ + AsymLogit on PR1855 Stack",
+  "date": "2026-04-30",
+  "track": "10min_16mb",
+  "status": "local implementation, light validation only",
+  "base_record": "records/track_10min_16mb/2026-04-27_SP8192_LQER_SparseGate_BOSSmearFix_9HpStack_1.0611",
+  "base_pr1855_val_bpb": 1.06107587,
+  "base_pr1855_val_loss": 2.32202732,
+  "val_loss": null,
+  "val_bpb": null,
+  "bytes_total": null,
+  "seeds": [],
+  "changes": [
+    "AWQ_LITE_ENABLED gate for globally selected activation-aware top-k column-group protection inside GPTQ weight tensors",
+    "AWQ_LITE_BITS, AWQ_LITE_GROUP_TOP_K, and AWQ_LITE_GROUP_SIZE env controls",
+    "ASYM_LOGIT_RESCALE gate with trainable softcap_pos and softcap_neg nn.Parameters initialized from LOGIT_SOFTCAP",
+    "Asymmetric softcap applied only to forward_logits and forward_ttt eval paths; training forward and fused CE remain symmetric",
+    "TTT_WEIGHT_DECAY default raised to 2.0, while the PR1855 reproduction command may override it"
+  ],
+  "default_env": {
+    "AWQ_LITE_ENABLED": 0,
+    "AWQ_LITE_BITS": 8,
+    "AWQ_LITE_GROUP_TOP_K": 1,
+    "AWQ_LITE_GROUP_SIZE": 64,
+    "ASYM_LOGIT_RESCALE": 0,
+    "TTT_WEIGHT_DECAY": 2.0
+  },
+  "technique_summary": "PR1855 stack plus AWQ-lite mixed GPTQ overlays for salient Hessian column groups and eval-only asymmetric logit softcapping."
+}
