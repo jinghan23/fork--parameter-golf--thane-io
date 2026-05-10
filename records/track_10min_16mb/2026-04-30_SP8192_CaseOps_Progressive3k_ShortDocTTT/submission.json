@@ -1,0 +1,108 @@
+{
+  "author": "rank2 reproduction worker",
+  "github_id": "local-rank2-worker",
+  "name": "SP8192 CaseOps Progressive3k ShortDocTTT",
+  "date": "2026-04-30",
+  "track": "10min_16mb",
+  "status": "implementation_only_unverified",
+  "base_record": "records/track_10min_16mb/2026-04-30_LongCtx_NoQV_QK525_on_1945_1.0586",
+  "constraints": {
+    "target_pr_2014_inspected": false,
+    "based_on_current_worktree_pr_1953_files": true,
+    "full_training_run_executed": false
+  },
+  "stack_components": {
+    "base": "PR #1855/1953 stack as present in this worktree, evolved from the LongCtx NoQV QK525 record files",
+    "tokenizer": "SP8192 CaseOps with byte sidecar BPB accounting",
+    "kept": [
+      "LQER",
+      "SparseGate",
+      "BOS-fixed SmearGate",
+      "AWQ-lite",
+      "Asymmetric Logit Rescale",
+      "QK_GAIN_INIT configured by env",
+      "phased score-first TTT"
+    ],
+    "progressive_context": {
+      "interface": "TRAIN_SEQ_SCHEDULE",
+      "example": "1024@0.35,2048@0.70,3072@1.0",
+      "TRAIN_SEQ_SCHEDULE_MODE": ["wallclock", "step"],
+      "runtime_validation": [
+        "TRAIN_SEQ_LEN equals max scheduled seq_len",
+        "each scheduled seq_len divides local microbatch tokens"
+      ],
+      "shape_warmup_controls": [
+        "SEQ_CHANGE_WARMUP_STEPS",
+        "COMPILE_SHAPE_WARMUP",
+        "COMPILE_SHAPE_WARMUP_ITERS",
+        "COMPILE_SHAPE_WARMUP_LOOP_MODES=auto|inactive|active|both"
+      ],
+      "record_env": {
+        "TRAIN_SEQ_LEN": 3072,
+        "TRAIN_SEQ_SCHEDULE": "1024@0.35,2048@0.70,3072@1.0",
+        "EVAL_SEQ_LEN": 3072,
+        "TTT_EVAL_SEQ_LEN": 3072
+      }
+    },
+    "ttt": {
+      "record_env": {
+        "TTT_MASK": "no_qv",
+        "TTT_Q_LORA": false,
+        "TTT_V_LORA": false,
+        "TTT_LOCAL_LR_MULT": 0.75,
+        "TTT_LORA_RANK": 80,
+        "PHASED_TTT_NUM_PHASES": 3,
+        "PHASED_TTT_PREFIX_DOCS": 2500
+      },
+      "generic_defaults_preserved": {
+        "TRAIN_SEQ_LEN": 2048,
+        "EVAL_SEQ_LEN": 2048,
+        "TTT_EVAL_SEQ_LEN": 2048,
+        "TTT_MASK": "",
+        "TTT_LOCAL_LR_MULT": 1.0
+      }
+    },
+    "short_doc_score_first": {
+      "env_fields": [
+        "TTT_SHORT_DOC_LEN",
+        "TTT_SHORT_LORA_ENABLED",
+        "TTT_SHORT_LORA_RANK",
+        "TTT_SHORT_LORA_LR",
+        "TTT_SHORT_WEIGHT_DECAY",
+        "TTT_SHORT_BETA2",
+        "TTT_SHORT_SCORE_FIRST_ENABLED",
+        "TTT_SHORT_CHUNK_SIZE",
+        "TTT_SHORT_SCORE_FIRST_STEPS",
+        "TTT_TRAIN_MIN_DOC_LEN",
+        "TTT_TRAIN_MAX_DOC_LEN",
+        "TTT_WARM_START_MEAN_ENABLED",
+        "TTT_WARM_START_MEAN_DOC_LEN"
+      ],
+      "record_env": {
+        "TTT_SHORT_DOC_LEN": 512,
+        "TTT_SHORT_SCORE_FIRST_ENABLED": true,
+        "TTT_SHORT_CHUNK_SIZE": 24,
+        "TTT_SHORT_SCORE_FIRST_STEPS": "256:16,512:24",
+        "TTT_SHORT_LORA_ENABLED": true,
+        "TTT_SHORT_LORA_RANK": 40,
+        "TTT_SHORT_LORA_LR": 0.000075
+      },
+      "behavior": "short docs use score-first chunks and may train locally with the short LoRA/optimizer after scoring; TTT_TRAIN_MIN_DOC_LEN/MAX_DOC_LEN are the only local-train doc filters, and only scored allowed docs enter phased global TTT"
+    }
+  },
+  "compliance": {
+    "score_before_update": "local TTT accumulates BPB before optimizer steps; short docs use short score-first chunks and can train with short LoRA after scored chunks",
+    "no_pre_quant_ttt": true,
+    "single_left_to_right_scoring": true,
+    "no_target_pr_lookup": true
+  },
+  "validation": {
+    "py_compile": "passed: python -m py_compile train_gpt.py",
+    "json": "passed: python -m json.tool submission.json",
+    "grep_checks": "passed for TRAIN_SEQ_SCHEDULE, generic defaults, 3072/no_qv/LR0.75 repro env, and short-doc TTT env names"
+  },
+  "files": {
+    "train_gpt": "train_gpt.py",
+    "readme": "README.md"
+  }
+}
