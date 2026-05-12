@@ -224,118 +224,27 @@ def softcapped_cross_entropy(
     raise ValueError(f"Unsupported reduction={reduction!r}")
 
 
-def _parse_int_list_env(name, default):
-    raw = os.environ.get(name, default)
-    return [int(x.strip()) for x in raw.split(",") if x.strip()]
-
-
-def _parse_float_list_env(name, default):
-    raw = os.environ.get(name, default)
-    return [float(x.strip()) for x in raw.split(",") if x.strip()]
-
-
-def _parse_train_seq_schedule(raw, train_seq_len):
-    raw = raw.strip()
-    if not raw:
-        return [(int(train_seq_len), 1.0)]
-    schedule = []
-    for part in raw.split(","):
-        piece = part.strip()
-        if not piece:
-            continue
-        if "@" not in piece:
-            raise ValueError(
-                "TRAIN_SEQ_SCHEDULE entries must use seq_len@progress, "
-                f"got {piece!r}"
-            )
-        seq_s, progress_s = piece.split("@", 1)
-        schedule.append((int(seq_s.strip()), float(progress_s.strip())))
-    if not schedule:
-        raise ValueError("TRAIN_SEQ_SCHEDULE must not be empty")
-    last = -float("inf")
-    for seq_len, progress in schedule:
-        if seq_len <= 0:
-            raise ValueError(f"TRAIN_SEQ_SCHEDULE seq_len must be positive: {seq_len}")
-        if progress <= last:
-            raise ValueError("TRAIN_SEQ_SCHEDULE progress cutoffs must increase")
-        last = progress
-    return schedule
-
-
-def _select_train_seq_len(h, step, wallclock_progress):
-    schedule = h.train_seq_schedule_parsed
-    if len(schedule) <= 1:
-        return h.train_seq_len
-    if h.train_seq_schedule_mode == "step":
-        progress = step / max(h.iterations, 1)
-    elif h.train_seq_schedule_mode == "wallclock":
-        progress = wallclock_progress
-    else:
-        raise ValueError(
-            "TRAIN_SEQ_SCHEDULE_MODE must be 'wallclock' or 'step', "
-            f"got {h.train_seq_schedule_mode!r}"
-        )
-    for seq_len, cutoff in schedule:
-        if progress <= cutoff:
-            return seq_len
-    return schedule[-1][0]
-
-
-def _validate_train_seq_schedule(h):
-    max_seq_len = max(seq_len for seq_len, _ in h.train_seq_schedule_parsed)
-    if h.train_seq_len != max_seq_len:
-        raise ValueError(
-            f"TRAIN_SEQ_LEN={h.train_seq_len} must equal max TRAIN_SEQ_SCHEDULE "
-            f"seq_len={max_seq_len}"
-        )
-    local_microbatch_tokens = h.train_batch_tokens // (
-        h.world_size * h.grad_accum_steps
-    )
-    for seq_len, _ in h.train_seq_schedule_parsed:
-        if local_microbatch_tokens % seq_len != 0:
-            raise ValueError(
-                f"TRAIN_SEQ_SCHEDULE seq_len={seq_len} must divide local "
-                f"microbatch tokens={local_microbatch_tokens}"
-            )
-
-
-def _compile_shape_warmup_loop_modes(h):
-    mode = h.compile_shape_warmup_loop_modes
-    if mode == "auto":
-        return [0, 1] if h.num_loops > 0 else [0]
-    if mode == "inactive":
-        return [0]
-    if mode == "active":
-        return [1]
-    if mode == "both":
-        return [0, 1]
-    raise ValueError(
-        "COMPILE_SHAPE_WARMUP_LOOP_MODES must be one of "
-        "auto, inactive, active, both"
-    )
-
-
 class Hyperparameters:
     data_dir = os.environ.get("DATA_DIR", "./data/")
     seed = int(os.environ.get("SEED", 1337))
     run_id = os.environ.get("RUN_ID", str(uuid.uuid4()))
     iterations = int(os.environ.get("ITERATIONS", 20000))
     warmdown_frac = float(os.environ.get("WARMDOWN_FRAC", 0.75))
+    warmdown_iters = int(os.environ.get("WARMDOWN_ITERS", 0))
+    midrun_cap_schedule = os.environ.get("MIDRUN_CAP_SCHEDULE", "").strip()
+    midrun_cap_log_updates = bool(int(os.environ.get("MIDRUN_CAP_LOG_UPDATES", "0")))
     warmup_steps = int(os.environ.get("WARMUP_STEPS", 20))
     train_batch_tokens = int(os.environ.get("TRAIN_BATCH_TOKENS", 786432))
     # Fused softcapped CE (Triton). Training-only — forward_logits eval path still uses
     # eager softcap+F.cross_entropy. Default ON since validated as at-worst neutral.
     fused_ce_enabled = bool(int(os.environ.get("FUSED_CE_ENABLED", "1")))
     train_seq_len = int(os.environ.get("TRAIN_SEQ_LEN", 2048))
-    train_seq_schedule = os.environ.get("TRAIN_SEQ_SCHEDULE", "").strip()
-    train_seq_schedule_parsed = _parse_train_seq_schedule(train_seq_schedule, train_seq_len)
+    train_seq_schedule = os.environ.get("TRAIN_SEQ_SCHEDULE", "")
     train_seq_schedule_mode = os.environ.get("TRAIN_SEQ_SCHEDULE_MODE", "wallclock").strip().lower()
     seq_change_warmup_steps = int(os.environ.get("SEQ_CHANGE_WARMUP_STEPS", 0))
     compile_shape_warmup = bool(int(os.environ.get("COMPILE_SHAPE_WARMUP", "0")))
-    compile_shape_warmup_iters = int(os.environ.get("COMPILE_SHAPE_WARMUP_ITERS", 1))
-    compile_shape_warmup_loop_modes = os.environ.get(
-        "COMPILE_SHAPE_WARMUP_LOOP_MODES", "auto"
-    ).strip().lower()
+    compile_shape_warmup_iters = int(os.environ.get("COMPILE_SHAPE_WARMUP_ITERS", "1"))
+    compile_shape_warmup_loop_modes = os.environ.get("COMPILE_SHAPE_WARMUP_LOOP_MODES", "auto").strip().lower()
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 500))
     max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 6e2))
     val_batch_tokens = int(os.environ.get("VAL_BATCH_TOKENS", 524288))
@@ -381,6 +290,7 @@ class Hyperparameters:
     adam_eps = float(os.environ.get("ADAM_EPS", 1e-08))
     grad_clip_norm = float(os.environ.get("GRAD_CLIP_NORM", 0.3))
     eval_stride = int(os.environ.get("EVAL_STRIDE", 64))
+    eval_include_tail = bool(int(os.environ.get("EVAL_INCLUDE_TAIL", "1")))
     adam_wd = float(os.environ.get("ADAM_WD", 0.02))
     muon_wd = float(os.environ.get("MUON_WD", 0.095))
     embed_wd = float(os.environ.get("EMBED_WD", 0.085))
@@ -400,19 +310,6 @@ class Hyperparameters:
     ttt_weight_decay = float(os.environ.get("TTT_WEIGHT_DECAY", 2.0))
     ttt_beta1 = float(os.environ.get("TTT_BETA1", 0))
     ttt_beta2 = float(os.environ.get("TTT_BETA2", 0.999))
-    ttt_short_doc_len = int(os.environ.get("TTT_SHORT_DOC_LEN", 512))
-    ttt_short_lora_enabled = bool(int(os.environ.get("TTT_SHORT_LORA_ENABLED", "0")))
-    ttt_short_lora_rank = int(os.environ.get("TTT_SHORT_LORA_RANK", ttt_lora_rank))
-    ttt_short_lora_lr = float(os.environ.get("TTT_SHORT_LORA_LR", ttt_lora_lr))
-    ttt_short_weight_decay = float(os.environ.get("TTT_SHORT_WEIGHT_DECAY", ttt_weight_decay))
-    ttt_short_beta2 = float(os.environ.get("TTT_SHORT_BETA2", ttt_beta2))
-    ttt_short_score_first_enabled = bool(int(os.environ.get("TTT_SHORT_SCORE_FIRST_ENABLED", "0")))
-    ttt_short_chunk_size = int(os.environ.get("TTT_SHORT_CHUNK_SIZE", ttt_chunk_size))
-    ttt_short_score_first_steps = os.environ.get("TTT_SHORT_SCORE_FIRST_STEPS", "").strip()
-    ttt_train_min_doc_len = int(os.environ.get("TTT_TRAIN_MIN_DOC_LEN", 0))
-    ttt_train_max_doc_len = int(os.environ.get("TTT_TRAIN_MAX_DOC_LEN", 0))
-    ttt_warm_start_mean_enabled = bool(int(os.environ.get("TTT_WARM_START_MEAN_ENABLED", "0")))
-    ttt_warm_start_mean_doc_len = int(os.environ.get("TTT_WARM_START_MEAN_DOC_LEN", ttt_short_doc_len))
     ttt_mask = os.environ.get("TTT_MASK", "").strip().lower()
     _ttt_q_default = "1"
     _ttt_v_default = "1"
@@ -434,6 +331,20 @@ class Hyperparameters:
     ttt_o_lora = bool(int(os.environ.get("TTT_O_LORA", "1")))
     ttt_optimizer = os.environ.get("TTT_OPTIMIZER", "adam")
     ttt_eval_batches = os.environ.get("TTT_EVAL_BATCHES", "")
+    ttt_short_doc_len = int(os.environ.get("TTT_SHORT_DOC_LEN", 512))
+    ttt_short_lora_enabled = bool(int(os.environ.get("TTT_SHORT_LORA_ENABLED", "0")))
+    ttt_short_lora_rank = int(os.environ.get("TTT_SHORT_LORA_RANK", ttt_lora_rank))
+    ttt_short_lora_lr = float(os.environ.get("TTT_SHORT_LORA_LR", ttt_lora_lr))
+    ttt_short_weight_decay = float(os.environ.get("TTT_SHORT_WEIGHT_DECAY", ttt_weight_decay))
+    ttt_short_beta2 = float(os.environ.get("TTT_SHORT_BETA2", ttt_beta2))
+    ttt_short_score_first_enabled = bool(int(os.environ.get("TTT_SHORT_SCORE_FIRST_ENABLED", "0")))
+    ttt_short_chunk_size = int(os.environ.get("TTT_SHORT_CHUNK_SIZE", ttt_chunk_size))
+    ttt_short_score_first_steps = os.environ.get("TTT_SHORT_SCORE_FIRST_STEPS", "")
+    ttt_train_min_doc_len = int(os.environ.get("TTT_TRAIN_MIN_DOC_LEN", "0"))
+    ttt_train_max_doc_len = int(os.environ.get("TTT_TRAIN_MAX_DOC_LEN", "0"))
+    ttt_warm_start_mean_enabled = bool(int(os.environ.get("TTT_WARM_START_MEAN_ENABLED", "0")))
+    ttt_warm_start_mean_doc_len = int(os.environ.get("TTT_WARM_START_MEAN_DOC_LEN", ttt_short_doc_len))
+    ttt_warm_start_mean_momentum = float(os.environ.get("TTT_WARM_START_MEAN_MOMENTUM", 0.95))
     val_doc_fraction = float(os.environ.get("VAL_DOC_FRACTION", 1.0))
     compressor = os.environ.get("COMPRESSOR", "brotli")
     gptq_calibration_batches = int(os.environ.get("GPTQ_CALIBRATION_BATCHES", 16))
@@ -587,6 +498,140 @@ def log(msg, console=True):
                 print(msg, file=f)
 
 
+def parse_train_seq_schedule(schedule, default_seq_len):
+    if not schedule.strip():
+        return [(1.0, int(default_seq_len))]
+    plan = []
+    for raw_stage in schedule.split(","):
+        raw_stage = raw_stage.strip()
+        if not raw_stage:
+            continue
+        if "@" not in raw_stage:
+            raise ValueError(
+                f"Invalid TRAIN_SEQ_SCHEDULE stage `{raw_stage}`; expected format like `1024@0.35`"
+            )
+        seq_raw, progress_raw = raw_stage.split("@", 1)
+        seq_len = int(seq_raw.strip())
+        progress = float(progress_raw.strip())
+        if seq_len <= 0:
+            raise ValueError("TRAIN_SEQ_SCHEDULE sequence lengths must be positive")
+        if not (0.0 < progress <= 1.0):
+            raise ValueError("TRAIN_SEQ_SCHEDULE progress fractions must be in (0, 1]")
+        plan.append((progress, seq_len))
+    if not plan:
+        return [(1.0, int(default_seq_len))]
+    plan.sort(key=lambda item: item[0])
+    if plan[-1][0] < 1.0:
+        plan.append((1.0, plan[-1][1]))
+    return plan
+
+
+def parse_scalar_schedule(schedule, default_value):
+    if not schedule.strip():
+        return [(0.0, float(default_value))]
+    plan = []
+    for raw_stage in schedule.split(","):
+        raw_stage = raw_stage.strip()
+        if not raw_stage:
+            continue
+        if "@" not in raw_stage:
+            raise ValueError(
+                f"Invalid scalar schedule stage `{raw_stage}`; expected format like `0.5@0.4`"
+            )
+        value_raw, progress_raw = raw_stage.split("@", 1)
+        value = float(value_raw.strip())
+        progress = float(progress_raw.strip())
+        if not (0.0 <= progress <= 1.0):
+            raise ValueError("Scalar schedule progress fractions must be in [0, 1]")
+        plan.append((progress, value))
+    if not plan:
+        return [(0.0, float(default_value))]
+    plan.sort(key=lambda item: item[0])
+    if plan[0][0] > 0.0:
+        plan.insert(0, (0.0, plan[0][1]))
+    return plan
+
+
+def schedule_value(plan, progress):
+    value = plan[0][1]
+    for threshold, candidate in plan:
+        if progress + 1e-12 >= threshold:
+            value = candidate
+        else:
+            break
+    return value
+
+
+def max_train_seq_len_from_schedule(plan, default_seq_len):
+    return max([int(default_seq_len), *[seq_len for _, seq_len in plan]])
+
+
+def validate_train_seq_plan_compatibility(
+    plan,
+    *,
+    global_tokens,
+    world_size,
+    grad_accum_steps,
+):
+    denom = world_size * grad_accum_steps
+    if denom <= 0:
+        raise ValueError(f"Invalid world_size * grad_accum_steps={denom}")
+    if global_tokens % denom != 0:
+        raise ValueError(
+            f"TRAIN_BATCH_TOKENS={global_tokens} must be divisible by world_size*grad_accum_steps={denom}"
+        )
+    local_tokens = global_tokens // denom
+    invalid_seq_lens = sorted(
+        {seq_len for _, seq_len in plan if local_tokens % seq_len != 0}
+    )
+    if invalid_seq_lens:
+        raise ValueError(
+            "TRAIN_SEQ_SCHEDULE contains sequence lengths incompatible with the local micro-batch: "
+            f"local_tokens={local_tokens}, invalid_seq_lens={invalid_seq_lens}. "
+            f"Each seq_len must divide {local_tokens} exactly."
+        )
+    return local_tokens
+
+
+def training_progress(
+    *,
+    step,
+    iterations,
+    elapsed_ms,
+    max_wallclock_ms,
+    schedule_mode,
+):
+    if schedule_mode == "step" or max_wallclock_ms is None or max_wallclock_ms <= 0:
+        return min(max(step / max(iterations, 1), 0.0), 1.0)
+    if schedule_mode != "wallclock":
+        raise ValueError(
+            f"Unsupported TRAIN_SEQ_SCHEDULE_MODE={schedule_mode!r}; expected 'wallclock' or 'step'"
+        )
+    return min(max(elapsed_ms / max(max_wallclock_ms, 1e-9), 0.0), 1.0)
+
+
+def current_train_seq_len(
+    plan,
+    *,
+    step,
+    iterations,
+    elapsed_ms,
+    max_wallclock_ms,
+    schedule_mode,
+):
+    progress = training_progress(
+        step=step,
+        iterations=iterations,
+        elapsed_ms=elapsed_ms,
+        max_wallclock_ms=max_wallclock_ms,
+        schedule_mode=schedule_mode,
+    )
+    for threshold, seq_len in plan:
+        if progress <= threshold:
+            return seq_len, progress
+    return plan[-1][1], progress
+
+
 class ValidationData:
     def __init__(self, h, device):
         self.sp = spm.SentencePieceProcessor(model_file=h.tokenizer_path)
@@ -594,7 +639,9 @@ class ValidationData:
             raise ValueError(
                 f"VOCAB_SIZE={h.vocab_size} does not match tokenizer vocab_size={int(self.sp.vocab_size())}"
             )
-        self.val_tokens = load_validation_tokens(h.val_files, h.eval_seq_len)
+        self.val_tokens = load_validation_tokens(
+            h.val_files, h.eval_seq_len, include_tail=h.eval_include_tail
+        )
         self.caseops_enabled = bool(getattr(h, "caseops_enabled", False))
         if self.caseops_enabled:
             self.base_bytes_lut = None
@@ -641,7 +688,7 @@ def build_sentencepiece_luts(sp, vocab_size, device):
     )
 
 
-def load_validation_tokens(pattern, seq_len):
+def load_validation_tokens(pattern, seq_len, include_tail=True):
     # Filter out CaseOps byte sidecar shards which share the val_*.bin glob.
     files = [
         Path(p)
@@ -651,6 +698,10 @@ def load_validation_tokens(pattern, seq_len):
     if not files:
         raise FileNotFoundError(f"No files found for pattern: {pattern}")
     tokens = torch.cat([load_data_shard(file) for file in files]).contiguous()
+    if include_tail:
+        if tokens.numel() <= 1:
+            raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
+        return tokens
     usable = (tokens.numel() - 1) // seq_len * seq_len
     if usable <= 0:
         raise ValueError(f"Validation split is too short for TRAIN_SEQ_LEN={seq_len}")
@@ -822,7 +873,13 @@ class DocumentPackingLoader:
         self.cursor += global_span
         return inputs, targets, cu_seqlens, max_seqlen
 
-    def next_batch(self, global_tokens, grad_accum_steps):
+    def next_batch(self, global_tokens, grad_accum_steps, max_seq_len=None):
+        if max_seq_len is None:
+            max_seq_len = self.max_seq_len
+        max_seq_len = int(max_seq_len)
+        if max_seq_len != self.max_seq_len:
+            self.max_seq_len = max_seq_len
+            self._prefetch_queue.clear()
         num_tokens_local = global_tokens // (self.world_size * grad_accum_steps)
         while len(self._prefetch_queue) < 2:
             self._prefetch_queue.append(
@@ -836,15 +893,6 @@ class DocumentPackingLoader:
             cu_seqlens.to(self.device, non_blocking=True),
             max_seqlen,
         )
-
-    def set_max_seq_len(self, max_seq_len):
-        max_seq_len = int(max_seq_len)
-        if max_seq_len == self.max_seq_len:
-            return
-        for fut in self._prefetch_queue:
-            fut.cancel()
-        self._prefetch_queue.clear()
-        self.max_seq_len = max_seq_len
 
 
 class ShuffledSequenceLoader:
@@ -3149,12 +3197,10 @@ def eval_val(h, device, val_data, model, forward_logits_fn=None):
             f"VAL_BATCH_SIZE must provide at least one sequence per rank; got VAL_BATCH_SIZE={h.val_batch_tokens}, WORLD_SIZE={h.world_size}, GRAD_ACCUM_STEPS={h.grad_accum_steps}, seq_len={seq_len}"
         )
     local_batch_seqs = local_batch_tokens // seq_len
-    total_seqs = (val_data.val_tokens.numel() - 1) // seq_len
-    seq_start = total_seqs * h.rank // h.world_size
-    seq_end = total_seqs * (h.rank + 1) // h.world_size
-
-    # TODO: Don't truncate this.
-    seq_end = seq_start + ((seq_end - seq_start) // local_batch_seqs) * local_batch_seqs
+    batch_targets = local_batch_seqs * seq_len
+    total_targets = val_data.val_tokens.numel() - 1
+    target_start = total_targets * h.rank // h.world_size
+    target_end = total_targets * (h.rank + 1) // h.world_size
 
     val_loss_sum = torch.zeros((), device=device, dtype=torch.float64)
     val_token_count = torch.zeros((), device=device, dtype=torch.float64)
@@ -3169,10 +3215,8 @@ def eval_val(h, device, val_data, model, forward_logits_fn=None):
     if BOS_ID is None:
         BOS_ID = 1
     with torch.no_grad():
-        for batch_seq_start in range(seq_start, seq_end, local_batch_seqs):
-            batch_seq_end = min(batch_seq_start + local_batch_seqs, seq_end)
-            raw_start = batch_seq_start * seq_len
-            raw_end = batch_seq_end * seq_len + 1
+        for raw_start in range(target_start, target_end, batch_targets):
+            raw_end = min(raw_start + batch_targets, target_end) + 1
             local = val_data.val_tokens[raw_start:raw_end].to(
                 device=device, dtype=torch.int64, non_blocking=True
             )
@@ -3226,22 +3270,6 @@ def _find_docs(all_tokens):
 
 def _build_ttt_global_batches(doc_entries, h, ascending=False):
     batch_size = h.ttt_batch_size
-    if h.ttt_short_score_first_enabled and h.ttt_short_doc_len > 0:
-        short_cutoff = h.ttt_short_doc_len
-        short_docs = [
-            entry for entry in doc_entries if entry[1][1] - 1 <= short_cutoff
-        ]
-        long_docs = [
-            entry for entry in doc_entries if entry[1][1] - 1 > short_cutoff
-        ]
-        short_docs.sort(key=lambda x: (x[1][1], x[0]))
-        long_docs.sort(key=lambda x: (-x[1][1], x[0]))
-        global_doc_entries = short_docs + long_docs
-        global_batches = [
-            global_doc_entries[i : i + batch_size]
-            for i in range(0, len(global_doc_entries), batch_size)
-        ]
-        return list(enumerate(global_batches))
     global_doc_entries = sorted(doc_entries, key=lambda x: x[1][1])
     global_batches = [
         global_doc_entries[i : i + batch_size]
@@ -3279,42 +3307,6 @@ def _compute_chunk_window(ci, pred_len, num_chunks, chunk_size, eval_seq_len):
     chunk_offset = chunk_start - win_start
     chunk_len = chunk_end - chunk_start
     return win_start, win_len, chunk_offset, chunk_len
-
-
-def _parse_short_score_first_steps(raw):
-    steps = []
-    for part in raw.split(","):
-        piece = part.strip()
-        if not piece:
-            continue
-        if ":" in piece:
-            max_doc_len_s, chunk_size_s = piece.split(":", 1)
-        elif "=" in piece:
-            max_doc_len_s, chunk_size_s = piece.split("=", 1)
-        else:
-            raise ValueError(
-                "TTT_SHORT_SCORE_FIRST_STEPS must look like '256:16,512:24'"
-            )
-        max_doc_len = int(max_doc_len_s.strip())
-        chunk_size = int(chunk_size_s.strip())
-        if max_doc_len <= 0 or chunk_size <= 0:
-            raise ValueError(
-                "TTT_SHORT_SCORE_FIRST_STEPS must look like '256:16,512:24'"
-            )
-        steps.append((max_doc_len, chunk_size))
-    steps.sort(key=lambda x: x[0])
-    return steps
-
-
-def _score_first_chunk_for_doc(h, max_doc_len):
-    if not h.ttt_short_score_first_enabled:
-        return h.ttt_chunk_size
-    for cutoff, chunk_size in h.ttt_short_score_first_steps_parsed:
-        if max_doc_len <= cutoff:
-            return chunk_size
-    if h.ttt_short_doc_len > 0 and max_doc_len <= h.ttt_short_doc_len:
-        return h.ttt_short_chunk_size or h.ttt_chunk_size
-    return h.ttt_chunk_size
 
 
 def _accumulate_bpb(
@@ -3493,16 +3485,8 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
     all_tokens_idx = all_tokens.to(torch.int32)
     docs = _find_docs(all_tokens)
     doc_entries = _select_ttt_doc_entries(docs, h)
+    target_tokens = sum(doc_len - 1 for _, doc_len in docs)
     prefix_doc_limit = max(0, min(len(doc_entries), int(h.phased_ttt_prefix_docs)))
-    h.ttt_short_score_first_steps_parsed = _parse_short_score_first_steps(
-        h.ttt_short_score_first_steps
-    )
-    short_doc_cutoff = h.ttt_short_doc_len
-    short_doc_count = (
-        sum(1 for _, (_, doc_len) in doc_entries if doc_len - 1 <= short_doc_cutoff)
-        if short_doc_cutoff > 0
-        else 0
-    )
     num_phases = max(1, int(h.phased_ttt_num_phases))
     phase_boundaries = []
     for pi in range(num_phases):
@@ -3515,10 +3499,48 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
         f" total_docs:{len(doc_entries)} prefix_docs:{prefix_doc_limit} "
         f"suffix_docs:{len(doc_entries) - prefix_doc_limit}"
         f" num_phases:{num_phases} boundaries:{phase_boundaries}"
-        f" short_doc_score_first:{int(h.ttt_short_score_first_enabled)}"
-        f" short_doc_cutoff:{short_doc_cutoff} short_docs:{short_doc_count}"
+        f" target_tokens:{target_tokens}"
     )
     chunk_size, eval_seq_len = h.ttt_chunk_size, h.ttt_eval_seq_len
+
+    def _parse_short_score_first_steps(raw):
+        steps = []
+        for item in str(raw).split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if ":" in item:
+                doc_raw, chunk_raw = item.split(":", 1)
+            elif "=" in item:
+                doc_raw, chunk_raw = item.split("=", 1)
+            else:
+                raise ValueError(
+                    "TTT_SHORT_SCORE_FIRST_STEPS must look like '256:16,512:24'"
+                )
+            doc_len = int(doc_raw.strip())
+            step_chunk = int(chunk_raw.strip())
+            if doc_len <= 0 or step_chunk <= 0:
+                raise ValueError("TTT short score-first steps must be positive")
+            steps.append((doc_len, step_chunk))
+        steps.sort(key=lambda x: x[0])
+        return steps
+
+    short_score_steps = _parse_short_score_first_steps(
+        h.ttt_short_score_first_steps
+    )
+
+    def _score_first_chunk_for_doc(max_doc_len):
+        if not h.ttt_short_score_first_enabled:
+            return chunk_size
+        if short_score_steps:
+            for doc_limit, step_chunk in short_score_steps:
+                if max_doc_len <= doc_limit:
+                    return step_chunk
+            return chunk_size
+        if max_doc_len <= h.ttt_short_doc_len and h.ttt_short_chunk_size > 0:
+            return h.ttt_short_chunk_size
+        return chunk_size
+
     eval_batch_set = None
     if h.ttt_eval_batches:
         eval_batch_set = set(int(x) for x in h.ttt_eval_batches.split(",") if x.strip())
@@ -3551,38 +3573,26 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
         q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
         mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
     ).to(device)
+    reusable_short_lora = None
+    reusable_short_opt = None
 
-    def _build_opt(lora, short=False):
-        local_lr = (
-            h.ttt_short_lora_lr
-            if short
-            else h.ttt_lora_lr * h.ttt_local_lr_mult
-        )
-        weight_decay = h.ttt_short_weight_decay if short else h.ttt_weight_decay
-        beta2 = h.ttt_short_beta2 if short else h.ttt_beta2
+    def _build_opt(lora, lr=None, weight_decay=None, beta2=None):
+        lr = h.ttt_lora_lr if lr is None else lr
+        lr = lr * h.ttt_local_lr_mult
+        weight_decay = h.ttt_weight_decay if weight_decay is None else weight_decay
+        beta2 = h.ttt_beta2 if beta2 is None else beta2
         if h.ttt_optimizer == "sgd":
             return torch.optim.SGD(
-                lora.parameters(), lr=local_lr,
+                lora.parameters(), lr=lr,
                 momentum=h.ttt_beta1, weight_decay=weight_decay,
             )
         return torch.optim.AdamW(
-            lora.parameters(), lr=local_lr,
+            lora.parameters(), lr=lr,
             betas=(h.ttt_beta1, beta2),
             eps=1e-10, weight_decay=weight_decay, fused=True,
         )
 
-    reusable_opt = _build_opt(reusable_lora)
-    reusable_short_lora = None
-    reusable_short_opt = None
-    if h.ttt_short_lora_enabled:
-        reusable_short_lora = BatchedTTTLoRA(
-            h.ttt_batch_size, base_model, h.ttt_short_lora_rank,
-            q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-            mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
-        ).to(device)
-        reusable_short_opt = _build_opt(reusable_short_lora, short=True)
-
-    def _reset_opt_state(opt):
+    def _reset_optimizer_state(opt):
         for s in opt.state.values():
             for k, v in s.items():
                 if isinstance(v, torch.Tensor):
@@ -3590,26 +3600,35 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                 elif k == "step":
                     s[k] = 0
 
-    def _apply_warm_start_mean(lora, pred_lens):
-        if not h.ttt_warm_start_mean_enabled:
-            return
-        max_len = h.ttt_warm_start_mean_doc_len
-        mask = torch.tensor(
-            [max_len <= 0 or pl <= max_len for pl in pred_lens],
-            dtype=torch.bool,
-            device=device,
-        )
-        if mask.sum().item() <= 1:
-            return
-        modules = [lora.lm_head_lora]
-        for loras in [lora.q_loras, lora.v_loras, lora.k_loras, lora.mlp_loras, lora.o_loras]:
-            if loras is not None:
-                modules.extend(loras)
+    def _apply_lora_template(lora, template):
+        if not template:
+            return False
         with torch.no_grad():
-            for mod in modules:
-                mean_a = mod.A[mask].mean(dim=0, keepdim=True)
-                mod.A[mask] = mean_a
+            for name, p in lora.named_parameters():
+                t = template.get(name)
+                if t is None or tuple(t.shape) != tuple(p.shape[1:]):
+                    return False
+            for name, p in lora.named_parameters():
+                t = template[name].to(device=p.device, dtype=p.dtype)
+                p.copy_(t.unsqueeze(0).expand_as(p))
+        return True
 
+    def _update_lora_template(template, lora):
+        momentum = float(h.ttt_warm_start_mean_momentum)
+        new_template = {}
+        with torch.no_grad():
+            for name, p in lora.named_parameters():
+                mean = p.detach().mean(dim=0).clone()
+                old = template.get(name) if template else None
+                if old is not None and tuple(old.shape) == tuple(mean.shape):
+                    mean = old.to(device=mean.device, dtype=mean.dtype).mul(momentum).add(
+                        mean, alpha=1.0 - momentum
+                    )
+                new_template[name] = mean
+        return new_template
+
+    reusable_opt = _build_opt(reusable_lora)
+    warm_lora_template = None
     local_scored_docs = []
     global_ttt_done = prefix_doc_limit == 0
     try:
@@ -3620,59 +3639,76 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
         orig_batch_idx, batch_entries = global_batches_sorted[queue_idx]
         batch = [doc for _, doc in batch_entries]
         bsz = len(batch)
+        doc_lens = [dl for _, dl in batch]
+        max_doc_len = max(doc_lens)
+        train_doc_allowed = [
+            (h.ttt_train_min_doc_len <= 0 or dl >= h.ttt_train_min_doc_len)
+            and (h.ttt_train_max_doc_len <= 0 or dl <= h.ttt_train_max_doc_len)
+            for dl in doc_lens
+        ]
+        train_doc_mask_t = torch.tensor(
+            train_doc_allowed, dtype=torch.float32, device=device
+        )
+        use_short_lora = h.ttt_short_lora_enabled and max_doc_len <= h.ttt_short_doc_len
+        batch_chunk_size = _score_first_chunk_for_doc(max_doc_len)
+        use_short_chunks = batch_chunk_size != chunk_size
+        batch_lora_rank = h.ttt_short_lora_rank if use_short_lora else h.ttt_lora_rank
+        batch_lora_lr = h.ttt_short_lora_lr if use_short_lora else h.ttt_lora_lr
+        batch_lora_wd = h.ttt_short_weight_decay if use_short_lora else h.ttt_weight_decay
+        batch_lora_beta2 = h.ttt_short_beta2 if use_short_lora else h.ttt_beta2
         prev_loss = loss_sum.item()
         prev_bytes = byte_sum.item()
         prev_tokens = token_count.item()
-        pred_lens = [doc_len - 1 for _, doc_len in batch]
-        short_doc_flags = [
-            h.ttt_short_score_first_enabled
-            and h.ttt_short_doc_len > 0
-            and pl <= h.ttt_short_doc_len
-            for pl in pred_lens
-        ]
-        train_doc_allowed = [
-            (h.ttt_train_min_doc_len <= 0 or pl >= h.ttt_train_min_doc_len)
-            and (h.ttt_train_max_doc_len <= 0 or pl <= h.ttt_train_max_doc_len)
-            for pl in pred_lens
-        ]
-        use_short_lora = bool(
-            h.ttt_short_lora_enabled
-            and any(short_doc_flags)
-            and all(short_doc_flags)
-        )
-        if use_short_lora and bsz == reusable_short_lora.bsz:
+        if use_short_lora and bsz == h.ttt_batch_size:
+            if reusable_short_lora is None:
+                reusable_short_lora = BatchedTTTLoRA(
+                    h.ttt_batch_size, base_model, h.ttt_short_lora_rank,
+                    q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+        mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+                ).to(device)
+                reusable_short_opt = _build_opt(
+                    reusable_short_lora,
+                    lr=h.ttt_short_lora_lr,
+                    weight_decay=h.ttt_short_weight_decay,
+                    beta2=h.ttt_short_beta2,
+                )
             reusable_short_lora.reset()
-            _reset_opt_state(reusable_short_opt)
+            _reset_optimizer_state(reusable_short_opt)
             cur_lora = reusable_short_lora
             cur_opt = reusable_short_opt
-        elif use_short_lora:
-            cur_lora = BatchedTTTLoRA(
-                bsz, base_model, h.ttt_short_lora_rank,
-                q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-                mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
-            ).to(device)
-            cur_opt = _build_opt(cur_lora, short=True)
-        elif bsz == reusable_lora.bsz:
+        elif (not use_short_lora) and bsz == reusable_lora.bsz:
             reusable_lora.reset()
-            _reset_opt_state(reusable_opt)
+            _reset_optimizer_state(reusable_opt)
             cur_lora = reusable_lora
             cur_opt = reusable_opt
         else:
             cur_lora = BatchedTTTLoRA(
-                bsz, base_model, h.ttt_lora_rank,
+                bsz, base_model, batch_lora_rank,
                 q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-                mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+        mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
             ).to(device)
-            cur_opt = _build_opt(cur_lora)
-        _apply_warm_start_mean(cur_lora, pred_lens)
-        batch_chunk_size = _score_first_chunk_for_doc(h, max(pred_lens))
+            cur_opt = _build_opt(
+                cur_lora,
+                lr=batch_lora_lr,
+                weight_decay=batch_lora_wd,
+                beta2=batch_lora_beta2,
+            )
+        template_used = False
+        if (
+            h.ttt_warm_start_mean_enabled
+            and max_doc_len <= h.ttt_warm_start_mean_doc_len
+        ):
+            template_used = _apply_lora_template(cur_lora, warm_lora_template)
+        pred_lens = [doc_len - 1 for _, doc_len in batch]
         num_chunks = [(pl + batch_chunk_size - 1) // batch_chunk_size for pl in pred_lens]
         max_nc = max(num_chunks)
         num_chunks_t = torch.tensor(num_chunks, dtype=torch.int64, device=device)
-        train_doc_allowed_t = torch.tensor(train_doc_allowed, dtype=torch.float32, device=device)
         for ci in range(max_nc):
             active = [ci < nc for nc in num_chunks]
-            needs_train = any(ci < nc - 1 for nc in num_chunks)
+            needs_train = any(
+                train_doc_allowed[b] and ci < nc - 1
+                for b, nc in enumerate(num_chunks)
+            )
             tok_starts = torch.zeros(bsz, dtype=torch.int64)
             tok_wls = torch.zeros(bsz, dtype=torch.int64)
             chunk_offsets_cpu = torch.zeros(bsz, dtype=torch.int64)
@@ -3743,7 +3779,7 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                     y_bytes=y_bytes_arg,
                 )
             if needs_train:
-                activate_chunk_mask = (num_chunks_t - 1 > ci).float() * train_doc_allowed_t
+                activate_chunk_mask = (num_chunks_t - 1 > ci).float() * train_doc_mask_t
                 for gi in range(h.ttt_grad_steps):
                     if gi > 0:
                         with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
@@ -3752,14 +3788,13 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                         :, chunk_offset : chunk_offset + batch_chunk_size
                     ].mean(dim=-1)
                     cur_opt.zero_grad(set_to_none=True)
-                    local_loss = (per_doc * activate_chunk_mask).sum()
-                    if activate_chunk_mask.sum().item() > 0:
-                        local_loss.backward()
-                        cur_opt.step()
+                    (per_doc * activate_chunk_mask).sum().backward()
+                    cur_opt.step()
             else:
                 del per_tok_loss
+        if h.ttt_warm_start_mean_enabled:
+            warm_lora_template = _update_lora_template(warm_lora_template, cur_lora)
         batch_num = orig_batch_idx + 1
-        doc_lens = [dl for _, dl in batch]
         should_report = batch_num in eval_batch_set if eval_batch_set is not None else True
         if should_report:
             cur_tokens = token_count.item()
@@ -3779,8 +3814,8 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                 f"ttp: b{batch_num}/{queue_len} bl:{b_loss:.4f} bb:{b_bpb:.4f} "
                 f"rl:{r_loss:.4f} rb:{r_bpb:.4f} dl:{min(doc_lens)}-{max(doc_lens)} "
                 f"gd:{int(global_ttt_done)} sr:{int(use_short_lora)} "
-                f"sf:{batch_chunk_size} tr:{sum(train_doc_allowed)}/{bsz} "
-                f"wt:{(h.ttt_short_weight_decay if use_short_lora else h.ttt_weight_decay):g}"
+                f"sf:{int(use_short_chunks)} tr:{sum(train_doc_allowed)}/{bsz} "
+                f"wt:{int(template_used)}"
             )
         if not global_ttt_done:
             local_scored_docs.extend(
@@ -3840,16 +3875,11 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                 reusable_lora = BatchedTTTLoRA(
                     h.ttt_batch_size, base_model, h.ttt_lora_rank,
                     q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-                    mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+        mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
                 ).to(device)
                 reusable_opt = _build_opt(reusable_lora)
-                if h.ttt_short_lora_enabled:
-                    reusable_short_lora = BatchedTTTLoRA(
-                        h.ttt_batch_size, base_model, h.ttt_short_lora_rank,
-                        q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-                        mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
-                    ).to(device)
-                    reusable_short_opt = _build_opt(reusable_short_lora, short=True)
+                reusable_short_lora = None
+                reusable_short_opt = None
                 current_phase += 1
                 if current_phase >= num_phases:
                     global_ttt_done = True
@@ -3890,7 +3920,6 @@ def timed_eval(label, fn, *args, **kwargs):
 
 
 def train_model(h, device, val_data):
-    _validate_train_seq_schedule(h)
     base_model = GPT(h).to(device).bfloat16()
     restore_fp32_params(base_model)
     compiled_model = torch.compile(base_model, dynamic=False, fullgraph=True)
@@ -3901,10 +3930,37 @@ def train_model(h, device, val_data):
     log(f"model_params:{sum(p.numel()for p in base_model.parameters())}")
     optimizers = Optimizers(h, base_model)
     train_loader = DocumentPackingLoader(h, device)
+    train_seq_plan = parse_train_seq_schedule(h.train_seq_schedule, h.train_seq_len)
+    midrun_cap_plan = parse_scalar_schedule(h.midrun_cap_schedule, 1.0)
+    max_train_seq_len = max_train_seq_len_from_schedule(train_seq_plan, h.train_seq_len)
+    if max_train_seq_len != h.train_seq_len:
+        raise ValueError(
+            f"TRAIN_SEQ_LEN={h.train_seq_len} must match the maximum sequence length in "
+            f"TRAIN_SEQ_SCHEDULE ({max_train_seq_len})"
+        )
+    local_microbatch_tokens = validate_train_seq_plan_compatibility(
+        train_seq_plan,
+        global_tokens=h.train_batch_tokens,
+        world_size=h.world_size,
+        grad_accum_steps=h.grad_accum_steps,
+    )
     log(
         "train_seq_schedule:"
-        f" mode:{h.train_seq_schedule_mode} schedule:{h.train_seq_schedule_parsed}"
+        + ",".join((f"{seq_len}@{threshold:.3f}" for threshold, seq_len in train_seq_plan))
     )
+    if h.midrun_cap_schedule:
+        log(
+            "midrun_cap_schedule:"
+            + ",".join(
+                (f"{value:.3f}@{threshold:.3f}" for threshold, value in midrun_cap_plan)
+            )
+        )
+    log(f"local_microbatch_tokens:{local_microbatch_tokens}")
+    active_train_seq_len = train_seq_plan[0][1]
+    seq_change_warmup_start_step = None
+    midrun_cap_active = False
+    midrun_cap_prev_scale = schedule_value(midrun_cap_plan, 0.0)
+    log(f"growth_stage:seq_len:{active_train_seq_len} progress:0.000")
     max_wallclock_ms = (
         1e3 * h.max_wallclock_seconds if h.max_wallclock_seconds > 0 else None
     )
@@ -3919,7 +3975,22 @@ def train_model(h, device, val_data):
             return step / max(h.iterations, 1)
         return elapsed_ms / max(max_wallclock_ms, 1e-09)
 
-    def lr_mul(frac):
+    def lr_mul(step, elapsed_ms, frac):
+        if h.warmdown_iters > 0:
+            if max_wallclock_ms is None:
+                warmdown_start = max(h.iterations - h.warmdown_iters, 0)
+                if warmdown_start <= step < h.iterations:
+                    return max(
+                        (h.iterations - step) / max(h.warmdown_iters, 1),
+                        h.min_lr,
+                    )
+                return 1.0
+            step_ms = elapsed_ms / max(step, 1)
+            warmdown_ms = h.warmdown_iters * step_ms
+            remaining_ms = max(max_wallclock_ms - elapsed_ms, 0.0)
+            if remaining_ms <= warmdown_ms:
+                return max(remaining_ms / max(warmdown_ms, 1e-9), h.min_lr)
+            return 1.0
         if h.warmdown_frac <= 0:
             return 1.0
         if frac >= 1.0 - h.warmdown_frac:
@@ -3927,35 +3998,16 @@ def train_model(h, device, val_data):
         return 1.0
 
     _clip_params = [p for p in base_model.parameters() if p.requires_grad]
-
-    def compile_shape_warmup(seq_len, iters, loop_active=None):
-        if iters <= 0:
-            return
-        old_loop_active = getattr(base_model, "looping_active", False)
-        if loop_active is not None:
-            base_model.looping_active = bool(loop_active)
-        train_loader.set_max_seq_len(seq_len)
-        for _ in range(iters):
-            optimizers.zero_grad_all()
-            x, y, cu_seqlens, _max_seqlen = train_loader.next_batch(
-                h.train_batch_tokens, h.grad_accum_steps
-            )
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                wloss = model(x, y, cu_seqlens=cu_seqlens, max_seqlen=seq_len)
-            (wloss / h.grad_accum_steps).backward()
-        optimizers.zero_grad_all()
-        if loop_active is not None:
-            base_model.looping_active = old_loop_active
-
-    def step_fn(step, lr_scale, current_train_seq_len):
-        train_loader.set_max_seq_len(current_train_seq_len)
+    def step_fn(step, lr_scale):
         train_loss = torch.zeros((), device=device)
         for micro_step in range(h.grad_accum_steps):
             x, y, cu_seqlens, _max_seqlen = train_loader.next_batch(
-                h.train_batch_tokens, h.grad_accum_steps
+                h.train_batch_tokens, h.grad_accum_steps, active_train_seq_len
             )
             with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                loss = model(x, y, cu_seqlens=cu_seqlens, max_seqlen=current_train_seq_len)
+                loss = model(
+                    x, y, cu_seqlens=cu_seqlens, max_seqlen=active_train_seq_len
+                )
             train_loss += loss.detach()
             (loss / h.grad_accum_steps).backward()
         train_loss /= h.grad_accum_steps
@@ -4004,44 +4056,80 @@ def train_model(h, device, val_data):
         warmup_cu_buckets = tuple(cu_bucket_size * i for i in range(1, 5))
         warmup_cu_iters = 3
         x, y, cu_seqlens, _ = train_loader.next_batch(
-            h.train_batch_tokens, h.grad_accum_steps
+            h.train_batch_tokens, h.grad_accum_steps, active_train_seq_len
         )
         log(f"warmup_cu_buckets:{','.join(str(b) for b in warmup_cu_buckets)} iters_each:{warmup_cu_iters}")
-        def _run_cu_bucket_warmup():
+
+        def _compile_warmup_work_items():
+            if not h.compile_shape_warmup:
+                items = [(h.train_seq_len, False)]
+                if h.num_loops > 0:
+                    items.append((h.train_seq_len, True))
+                return items
+            loop_mode = h.compile_shape_warmup_loop_modes
+            if loop_mode not in {"auto", "inactive", "active", "both"}:
+                raise ValueError(
+                    "COMPILE_SHAPE_WARMUP_LOOP_MODES must be one of auto,inactive,active,both"
+                )
+            items = []
+            stage_start = 0.0
+            for stage_end, seq_len in train_seq_plan:
+                if loop_mode == "inactive" or h.num_loops <= 0:
+                    modes = [False]
+                elif loop_mode == "active":
+                    modes = [True]
+                elif loop_mode == "both":
+                    modes = [False, True]
+                else:
+                    modes = []
+                    if stage_start < h.enable_looping_at:
+                        modes.append(False)
+                    if stage_end > h.enable_looping_at:
+                        modes.append(True)
+                    if not modes:
+                        modes.append(False)
+                for loop_active in modes:
+                    item = (seq_len, loop_active)
+                    if item not in items:
+                        items.append(item)
+                stage_start = stage_end
+            return items
+
+        def _run_cu_bucket_warmup(seq_len):
             for bucket_len in warmup_cu_buckets:
-                boundaries = list(range(0, x.size(1), max(h.train_seq_len, 1)))
+                boundaries = list(range(0, x.size(1), max(seq_len, 1)))
                 if boundaries[-1] != x.size(1):
                     boundaries.append(x.size(1))
+                if bucket_len < len(boundaries):
+                    continue
                 cu = torch.full((bucket_len,), x.size(1), dtype=torch.int32, device=device)
                 cu[: len(boundaries)] = torch.tensor(boundaries, dtype=torch.int32, device=device)
                 for _ in range(warmup_cu_iters):
                     optimizers.zero_grad_all()
                     with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=True):
-                        wloss = model(x, y, cu_seqlens=cu, max_seqlen=h.train_seq_len)
+                        wloss = model(x, y, cu_seqlens=cu, max_seqlen=seq_len)
                     (wloss / h.grad_accum_steps).backward()
             optimizers.zero_grad_all()
-        _run_cu_bucket_warmup()
-        if h.num_loops > 0:
-            base_model.looping_active = True
-            _run_cu_bucket_warmup()
-            base_model.looping_active = False
+
+        warmup_items = _compile_warmup_work_items()
         if h.compile_shape_warmup:
-            seq_lens = [seq_len for seq_len, _ in h.train_seq_schedule_parsed]
-            loop_modes = _compile_shape_warmup_loop_modes(h)
             log(
-                f"compile_shape_warmup: seq_lens:{seq_lens} "
-                f"iters:{h.compile_shape_warmup_iters} "
-                f"loop_mode:{h.compile_shape_warmup_loop_modes} loop_modes:{loop_modes}"
+                "compile_shape_warmup:start "
+                + ",".join(
+                    (f"{seq}x{'loop' if loop else 'plain'}" for seq, loop in warmup_items)
+                )
             )
-            for loop_mode in loop_modes:
-                if loop_mode and h.num_loops <= 0:
-                    continue
-                for seq_len in seq_lens:
-                    compile_shape_warmup(
-                        seq_len, h.compile_shape_warmup_iters, loop_active=loop_mode
-                    )
+        for seq_len, loop_active in warmup_items:
+            base_model.looping_active = bool(loop_active)
+            if h.compile_shape_warmup:
+                log(
+                    f"compile_shape_warmup:shape seq_len:{seq_len} loop:{int(loop_active)}"
+                )
+            for _ in range(max(h.compile_shape_warmup_iters if h.compile_shape_warmup else 1, 1)):
+                _run_cu_bucket_warmup(seq_len)
+        base_model.looping_active = False
         for warmup_step in range(h.warmup_steps):
-            step_fn(warmup_step, 1.0, h.train_seq_len)
+            step_fn(warmup_step, 1.0)
             if (
                 warmup_step <= 5
                 or (warmup_step + 1) % 10 == 0
@@ -4054,7 +4142,7 @@ def train_model(h, device, val_data):
                 f"loop_warmup:enabled encoder:{base_model.encoder_indices} decoder:{base_model.decoder_indices}"
             )
             for warmup_step in range(h.warmup_steps):
-                step_fn(warmup_step, 1.0, h.train_seq_len)
+                step_fn(warmup_step, 1.0)
                 if (
                     warmup_step <= 5
                     or (warmup_step + 1) % 10 == 0
@@ -4080,7 +4168,6 @@ def train_model(h, device, val_data):
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     step = 0
-    last_train_seq_len = None
     while True:
         last_step = (
             step == h.iterations
@@ -4108,21 +4195,50 @@ def train_model(h, device, val_data):
                 )
             break
         elapsed_ms = training_time_ms + 1e3 * (time.perf_counter() - t0)
-        frac = training_frac(step, elapsed_ms)
-        scale = lr_mul(frac)
-        current_train_seq_len = _select_train_seq_len(h, step, frac)
-        if current_train_seq_len != last_train_seq_len:
-            log(
-                f"train_seq_schedule: step:{step} mode:{h.train_seq_schedule_mode} "
-                f"progress:{frac:.3f} train_seq_len:{current_train_seq_len}"
-            )
-            if last_train_seq_len is not None and h.seq_change_warmup_steps > 0:
-                compile_shape_warmup(
-                    current_train_seq_len,
-                    h.seq_change_warmup_steps,
-                    loop_active=getattr(base_model, "looping_active", False),
+        stage_seq_len, frac = current_train_seq_len(
+            train_seq_plan,
+            step=step,
+            iterations=h.iterations,
+            elapsed_ms=elapsed_ms,
+            max_wallclock_ms=max_wallclock_ms,
+            schedule_mode=h.train_seq_schedule_mode,
+        )
+        if stage_seq_len != active_train_seq_len:
+            active_train_seq_len = stage_seq_len
+            log(f"growth_stage:seq_len:{active_train_seq_len} progress:{frac:.3f} step:{step}")
+            if h.seq_change_warmup_steps > 0 and step > 0:
+                seq_change_warmup_start_step = step
+                log(
+                    f"growth_stage_rewarmup:start step:{step} steps:{h.seq_change_warmup_steps} "
+                    f"seq_len:{active_train_seq_len}"
                 )
-            last_train_seq_len = current_train_seq_len
+        scale = lr_mul(step, elapsed_ms, frac)
+        cap_scale = schedule_value(midrun_cap_plan, frac)
+        cap_active = cap_scale < 0.999999
+        if cap_active and not midrun_cap_active:
+            log(f"midrun_cap:start step:{step} progress:{frac:.3f} scale:{cap_scale:.3f}")
+        elif (
+            cap_active
+            and h.midrun_cap_log_updates
+            and abs(cap_scale - midrun_cap_prev_scale) > 1e-6
+        ):
+            log(f"midrun_cap:update step:{step} progress:{frac:.3f} scale:{cap_scale:.3f}")
+        if cap_active:
+            scale *= cap_scale
+        midrun_cap_active = cap_active
+        midrun_cap_prev_scale = cap_scale
+        if seq_change_warmup_start_step is not None and h.seq_change_warmup_steps > 0:
+            rewarm_progress = min(
+                max(
+                    (step - seq_change_warmup_start_step + 1)
+                    / max(h.seq_change_warmup_steps, 1),
+                    0.0,
+                ),
+                1.0,
+            )
+            scale *= rewarm_progress
+            if rewarm_progress >= 1.0:
+                seq_change_warmup_start_step = None
         if (
             h.num_loops > 0
             and not base_model.looping_active
@@ -4132,7 +4248,7 @@ def train_model(h, device, val_data):
             log(
                 f"layer_loop:enabled step:{step} frac:{frac:.3f} encoder:{base_model.encoder_indices} decoder:{base_model.decoder_indices}"
             )
-        train_loss = step_fn(step, scale, current_train_seq_len)
+        train_loss = step_fn(step, scale)
         with torch.no_grad():
             for ema_t, t in _ema_pairs:
                 ema_t.mul_(ema_decay).add_(t.detach(), alpha=1.0 - ema_decay)
@@ -4144,7 +4260,7 @@ def train_model(h, device, val_data):
         if should_log_train:
             tok_per_sec = step * h.train_batch_tokens / (approx_training_time_ms / 1e3)
             log(
-                f"{step}/{h.iterations} train_loss: {train_loss.item():.4f} train_seq_len:{current_train_seq_len} train_time: {approx_training_time_ms/60000:.1f}m tok/s: {tok_per_sec:.0f}"
+                f"{step}/{h.iterations} train_loss: {train_loss.item():.4f} train_time: {approx_training_time_ms/60000:.1f}m tok/s: {tok_per_sec:.0f}"
             )
         reached_cap = (
             forced_stop_step <= 0
@@ -4160,6 +4276,9 @@ def train_model(h, device, val_data):
     log(
         f"peak memory allocated: {torch.cuda.max_memory_allocated()//1024//1024} MiB reserved: {torch.cuda.max_memory_reserved()//1024//1024} MiB"
     )
+    if h.ema_decay <= 0:
+        log("averaging:none keeping current weights")
+        return base_model, compiled_model, compiled_forward_logits
     log("ema:applying EMA weights")
     current_state = base_model.state_dict()
     avg_state = {
@@ -4199,6 +4318,11 @@ def train_and_eval(h, device):
             BOS_ID = 1
         base_model = GPT(h).to(device).bfloat16()
         state = torch.load(h.model_path, map_location="cpu")
+        template = base_model.state_dict()
+        for key in ("softcap_pos", "softcap_neg"):
+            if key not in state and key in template:
+                state[key] = template[key].detach().cpu().clone()
+                log(f"quantize_only:added neutral missing {key}")
         base_model.load_state_dict(state, strict=True)
         del state
         serialize(h, base_model, Path(__file__).read_text(encoding="utf-8"))
@@ -4283,46 +4407,46 @@ def train_and_eval(h, device):
             BOS_ID = 1
         t_warmup = time.perf_counter()
         warmup_bszes = [h.ttt_batch_size]
-        short_step_chunks = [
-            chunk for _, chunk in _parse_short_score_first_steps(h.ttt_short_score_first_steps)
-        ]
-        warmup_ctx_lens = sorted(
-            {
-                h.ttt_chunk_size,
-                h.ttt_eval_seq_len,
-                *(c for c in short_step_chunks if c > 0),
-                *([h.ttt_short_chunk_size] if h.ttt_short_chunk_size > 0 else []),
-            }
-        )
         for bsz in warmup_bszes:
-            warmup_specs = [(h.ttt_lora_rank, h.ttt_lora_lr * h.ttt_local_lr_mult, h.ttt_beta2, h.ttt_weight_decay)]
-            if h.ttt_short_lora_enabled:
-                warmup_specs.append(
-                    (h.ttt_short_lora_rank, h.ttt_short_lora_lr, h.ttt_short_beta2, h.ttt_short_weight_decay)
-                )
-            for rank, lr, beta2, weight_decay in warmup_specs:
-                wl = BatchedTTTLoRA(
-                    bsz, ttt_model, rank,
-                    q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
-                    mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
-                ).to(device)
-                wo = torch.optim.AdamW(
-                    wl.parameters(),
-                    lr=lr,
-                    betas=(h.ttt_beta1, beta2),
-                    eps=1e-10,
-                    weight_decay=weight_decay,
-                    fused=True,
-                )
-                for ctx_len in warmup_ctx_lens:
-                    xw = torch.randint(0, h.vocab_size, (bsz, ctx_len), device=device, dtype=torch.int64)
-                    yw = torch.randint(0, h.vocab_size, (bsz, ctx_len), device=device, dtype=torch.int64)
-                    with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                        ptl = fwd_ttt_compiled(xw, yw, lora=wl)
-                    ptl[:, : min(h.ttt_chunk_size, ctx_len)].mean(dim=-1).sum().backward()
-                    wo.step()
-                    wo.zero_grad(set_to_none=True)
-                del wl, wo
+            wl = BatchedTTTLoRA(
+                bsz, ttt_model, h.ttt_lora_rank,
+                q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+                mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+            ).to(device)
+            wo = torch.optim.AdamW(
+                wl.parameters(),
+                lr=h.ttt_lora_lr * h.ttt_local_lr_mult,
+                betas=(h.ttt_beta1, h.ttt_beta2),
+                eps=1e-10,
+                weight_decay=h.ttt_weight_decay,
+                fused=True,
+            )
+            warmup_ctx_lens = [h.ttt_chunk_size, h.ttt_eval_seq_len]
+            if (
+                h.ttt_short_score_first_enabled
+                and h.ttt_short_chunk_size not in warmup_ctx_lens
+            ):
+                warmup_ctx_lens.insert(0, h.ttt_short_chunk_size)
+            for item in str(h.ttt_short_score_first_steps).split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                sep = ":" if ":" in item else "="
+                if sep not in item:
+                    continue
+                _, chunk_raw = item.split(sep, 1)
+                step_chunk = int(chunk_raw.strip())
+                if step_chunk > 0 and step_chunk not in warmup_ctx_lens:
+                    warmup_ctx_lens.insert(0, step_chunk)
+            for ctx_len in warmup_ctx_lens:
+                xw = torch.randint(0, h.vocab_size, (bsz, ctx_len), device=device, dtype=torch.int64)
+                yw = torch.randint(0, h.vocab_size, (bsz, ctx_len), device=device, dtype=torch.int64)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    ptl = fwd_ttt_compiled(xw, yw, lora=wl)
+                ptl[:, : min(h.ttt_chunk_size, ctx_len)].mean(dim=-1).sum().backward()
+                wo.step()
+                wo.zero_grad(set_to_none=True)
+            del wl, wo
         torch.cuda.empty_cache()
         compile_elapsed = time.perf_counter() - t_warmup
         log(f"ttt_lora:compile warmup done ({compile_elapsed:.1f}s)")
@@ -4375,7 +4499,15 @@ def main():
     enable_mem_efficient_sdp(False)
     enable_math_sdp(False)
     torch._dynamo.config.optimize_ddp = False
-    torch._dynamo.config.cache_size_limit = 64
+    dynamo_cache_size_limit = int(os.environ.get("DYNAMO_CACHE_SIZE_LIMIT", "128"))
+    torch._dynamo.config.cache_size_limit = dynamo_cache_size_limit
+    if hasattr(torch._dynamo.config, "recompile_limit"):
+        torch._dynamo.config.recompile_limit = dynamo_cache_size_limit
+    if hasattr(torch._dynamo.config, "accumulated_cache_size_limit"):
+        torch._dynamo.config.accumulated_cache_size_limit = max(
+            int(os.environ.get("DYNAMO_ACCUMULATED_CACHE_SIZE_LIMIT", "1024")),
+            dynamo_cache_size_limit,
+        )
     h = Hyperparameters()
     set_logging_hparams(h)
     if h.is_main_process:

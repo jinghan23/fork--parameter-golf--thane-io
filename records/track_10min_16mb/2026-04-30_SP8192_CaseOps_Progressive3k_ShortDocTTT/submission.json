@@ -1,108 +1,86 @@
 {
-  "author": "rank2 reproduction worker",
-  "github_id": "local-rank2-worker",
-  "name": "SP8192 CaseOps Progressive3k ShortDocTTT",
+  "author": "Simon Bissonnette",
+  "github_id": "simonbissonnette",
+  "name": "SP8192 CaseOps + Progressive 3k Context Growth + Short-Doc Score-First TTT",
+  "blurb": "Builds on the merged PR #1855 CaseOps/SP8192/LQER/SparseAttnGate/BOS-fixed SmearGate stack, adding wallclock progressive training context growth to 3072 tokens, PR #1953-style long-context no_qv TTT settings, and a short-document score-first TTT chunk schedule (<=256 tokens uses chunk 8, <=2000 tokens uses chunk 24). Full validation target coverage is preserved: val_tokens == target_tokens == 47,853,343 in all included logs.",
   "date": "2026-04-30",
   "track": "10min_16mb",
-  "status": "implementation_only_unverified",
-  "base_record": "records/track_10min_16mb/2026-04-30_LongCtx_NoQV_QK525_on_1945_1.0586",
-  "constraints": {
-    "target_pr_2014_inspected": false,
-    "based_on_current_worktree_pr_1953_files": true,
-    "full_training_run_executed": false
-  },
-  "stack_components": {
-    "base": "PR #1855/1953 stack as present in this worktree, evolved from the LongCtx NoQV QK525 record files",
-    "tokenizer": "SP8192 CaseOps with byte sidecar BPB accounting",
-    "kept": [
-      "LQER",
-      "SparseGate",
-      "BOS-fixed SmearGate",
-      "AWQ-lite",
-      "Asymmetric Logit Rescale",
-      "QK_GAIN_INIT configured by env",
-      "phased score-first TTT"
-    ],
-    "progressive_context": {
-      "interface": "TRAIN_SEQ_SCHEDULE",
-      "example": "1024@0.35,2048@0.70,3072@1.0",
-      "TRAIN_SEQ_SCHEDULE_MODE": ["wallclock", "step"],
-      "runtime_validation": [
-        "TRAIN_SEQ_LEN equals max scheduled seq_len",
-        "each scheduled seq_len divides local microbatch tokens"
-      ],
-      "shape_warmup_controls": [
-        "SEQ_CHANGE_WARMUP_STEPS",
-        "COMPILE_SHAPE_WARMUP",
-        "COMPILE_SHAPE_WARMUP_ITERS",
-        "COMPILE_SHAPE_WARMUP_LOOP_MODES=auto|inactive|active|both"
-      ],
-      "record_env": {
-        "TRAIN_SEQ_LEN": 3072,
-        "TRAIN_SEQ_SCHEDULE": "1024@0.35,2048@0.70,3072@1.0",
-        "EVAL_SEQ_LEN": 3072,
-        "TTT_EVAL_SEQ_LEN": 3072
-      }
+  "val_loss": 2.31441043,
+  "val_bpb": 1.05759252,
+  "val_loss_std": 0.00074604,
+  "val_bpb_std": 0.00034091,
+  "seeds": [42, 314, 0],
+  "seed_results": {
+    "42": {
+      "val_loss": 2.31400153,
+      "val_bpb": 1.05740567,
+      "artifact_bytes": 15981945,
+      "steps": 4888,
+      "step_avg_ms": 121.9,
+      "train_wallclock_ms": 596025,
+      "eval_time_s": 572.4,
+      "val_tokens": 47853343,
+      "target_tokens": 47853343,
+      "pre_quant_val_bpb": 1.05993108,
+      "quantized_val_bpb": 1.06833072
     },
-    "ttt": {
-      "record_env": {
-        "TTT_MASK": "no_qv",
-        "TTT_Q_LORA": false,
-        "TTT_V_LORA": false,
-        "TTT_LOCAL_LR_MULT": 0.75,
-        "TTT_LORA_RANK": 80,
-        "PHASED_TTT_NUM_PHASES": 3,
-        "PHASED_TTT_PREFIX_DOCS": 2500
-      },
-      "generic_defaults_preserved": {
-        "TRAIN_SEQ_LEN": 2048,
-        "EVAL_SEQ_LEN": 2048,
-        "TTT_EVAL_SEQ_LEN": 2048,
-        "TTT_MASK": "",
-        "TTT_LOCAL_LR_MULT": 1.0
-      }
+    "314": {
+      "val_loss": 2.31377258,
+      "val_bpb": 1.05730104,
+      "artifact_bytes": 15984387,
+      "steps": 4882,
+      "step_avg_ms": 122.1,
+      "train_wallclock_ms": 595976,
+      "eval_time_s": 489.9,
+      "val_tokens": 47853343,
+      "target_tokens": 47853343,
+      "pre_quant_val_bpb": 1.05975470,
+      "quantized_val_bpb": 1.06832443
     },
-    "short_doc_score_first": {
-      "env_fields": [
-        "TTT_SHORT_DOC_LEN",
-        "TTT_SHORT_LORA_ENABLED",
-        "TTT_SHORT_LORA_RANK",
-        "TTT_SHORT_LORA_LR",
-        "TTT_SHORT_WEIGHT_DECAY",
-        "TTT_SHORT_BETA2",
-        "TTT_SHORT_SCORE_FIRST_ENABLED",
-        "TTT_SHORT_CHUNK_SIZE",
-        "TTT_SHORT_SCORE_FIRST_STEPS",
-        "TTT_TRAIN_MIN_DOC_LEN",
-        "TTT_TRAIN_MAX_DOC_LEN",
-        "TTT_WARM_START_MEAN_ENABLED",
-        "TTT_WARM_START_MEAN_DOC_LEN"
-      ],
-      "record_env": {
-        "TTT_SHORT_DOC_LEN": 512,
-        "TTT_SHORT_SCORE_FIRST_ENABLED": true,
-        "TTT_SHORT_CHUNK_SIZE": 24,
-        "TTT_SHORT_SCORE_FIRST_STEPS": "256:16,512:24",
-        "TTT_SHORT_LORA_ENABLED": true,
-        "TTT_SHORT_LORA_RANK": 40,
-        "TTT_SHORT_LORA_LR": 0.000075
-      },
-      "behavior": "short docs use score-first chunks and may train locally with the short LoRA/optimizer after scoring; TTT_TRAIN_MIN_DOC_LEN/MAX_DOC_LEN are the only local-train doc filters, and only scored allowed docs enter phased global TTT"
+    "0": {
+      "val_loss": 2.31545717,
+      "val_bpb": 1.05807084,
+      "artifact_bytes": 15981122,
+      "steps": 4884,
+      "step_avg_ms": 122.0,
+      "train_wallclock_ms": 596022,
+      "eval_time_s": 493.5,
+      "val_tokens": 47853343,
+      "target_tokens": 47853343,
+      "pre_quant_val_bpb": 1.06072266,
+      "quantized_val_bpb": 1.06902034
     }
   },
+  "comparison_baseline": "PR #1855 merged leaderboard record",
+  "comparison_baseline_bpb": 1.06107587,
+  "comparison_baseline_loss": 2.32202732,
+  "delta_vs_leaderboard_bpb": -0.00348335,
+  "delta_vs_leaderboard_nats": -0.00761689,
+  "artifact_bytes_mean": 15982485,
+  "artifact_bytes_max": 15984387,
+  "bytes_total": 15984387,
+  "train_steps_mean": 4884.67,
+  "train_wallclock_ms_mean": 596008,
+  "train_wallclock_ms_max": 596025,
+  "step_avg_ms_mean": 122.0,
+  "eval_time_s_mean": 518.6,
+  "eval_time_s_max": 572.4,
+  "hardware": "8xH100 80GB SXM",
+  "pytorch_version": "2.9+",
+  "technique_summary": "11L 512d SP8192 CaseOps stack with LQER asymmetric rank-4 correction, SparseAttnGate, BOS-fixed SmearGate, Polar Express Muon, AWQ-lite, asymmetric logit rescale, per-group compression, wallclock progressive context growth (1024@10%, 2048@70%, 3072 final), QK_GAIN_INIT=5.25, no_qv LoRA TTT mask, TTT_LOCAL_LR_MULT=0.75, and short-document score-first TTT chunks (256:8, 2000:24).",
   "compliance": {
-    "score_before_update": "local TTT accumulates BPB before optimizer steps; short docs use short score-first chunks and can train with short LoRA after scored chunks",
-    "no_pre_quant_ttt": true,
-    "single_left_to_right_scoring": true,
-    "no_target_pr_lookup": true
+    "artifact_under_16mb": true,
+    "train_under_600s_strict": true,
+    "eval_under_600s": true,
+    "three_seeds": true,
+    "full_validation_targets": true,
+    "score_before_update": "Quantized phased TTT scores each validation chunk before the LoRA update; short-doc chunk schedule only changes chunk granularity.",
+    "no_validation_training_leak": true,
+    "val_tokens_equal_target_tokens": true
   },
-  "validation": {
-    "py_compile": "passed: python -m py_compile train_gpt.py",
-    "json": "passed: python -m json.tool submission.json",
-    "grep_checks": "passed for TRAIN_SEQ_SCHEDULE, generic defaults, 3072/no_qv/LR0.75 repro env, and short-doc TTT env names"
-  },
-  "files": {
-    "train_gpt": "train_gpt.py",
-    "readme": "README.md"
+  "logs": {
+    "seed42": "train_seed42.log",
+    "seed314": "train_seed314.log",
+    "seed0": "train_seed0.log"
   }
 }
