@@ -239,7 +239,7 @@ class Hyperparameters:
     train_log_every = int(os.environ.get("TRAIN_LOG_EVERY", 500))
     max_wallclock_seconds = float(os.environ.get("MAX_WALLCLOCK_SECONDS", 6e2))
     val_batch_tokens = int(os.environ.get("VAL_BATCH_TOKENS", 524288))
-    eval_seq_len = int(os.environ.get("EVAL_SEQ_LEN", 2560))
+    eval_seq_len = int(os.environ.get("EVAL_SEQ_LEN", 2048))
     val_loss_every = int(os.environ.get("VAL_LOSS_EVERY", 4000))
     vocab_size = int(os.environ.get("VOCAB_SIZE", 8192))
     num_layers = int(os.environ.get("NUM_LAYERS", 11))
@@ -256,7 +256,7 @@ class Hyperparameters:
     rope_train_seq_len = int(os.environ.get("ROPE_TRAIN_SEQ_LEN", 2048))
     rope_yarn = bool(int(os.environ.get("ROPE_YARN", "0")))
     ln_scale = bool(int(os.environ.get("LN_SCALE", "1")))
-    qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 5.25))
+    qk_gain_init = float(os.environ.get("QK_GAIN_INIT", 5.0))
     num_loops = int(os.environ.get("NUM_LOOPS", 2))
     loop_start = int(os.environ.get("LOOP_START", 3))
     loop_end = int(os.environ.get("LOOP_END", 5))
@@ -288,9 +288,9 @@ class Hyperparameters:
     ttt_enabled = bool(int(os.environ.get("TTT_ENABLED", "1")))
     ttt_lora_rank = int(os.environ.get("TTT_LORA_RANK", 96))
     ttt_lora_lr = float(os.environ.get("TTT_LORA_LR", 0.0001))
-    ttt_local_lr_mult = float(os.environ.get("TTT_LOCAL_LR_MULT", 0.75))
+    ttt_local_lr_mult = float(os.environ.get("TTT_LOCAL_LR_MULT", 1.0))
     ttt_chunk_size = int(os.environ.get("TTT_CHUNK_SIZE", 48))
-    ttt_eval_seq_len = int(os.environ.get("TTT_EVAL_SEQ_LEN", 2560))
+    ttt_eval_seq_len = int(os.environ.get("TTT_EVAL_SEQ_LEN", 2048))
     ttt_batch_size = int(os.environ.get("TTT_BATCH_SIZE", 64))
     ttt_grad_steps = int(os.environ.get("TTT_GRAD_STEPS", 1))
     # V19: PR #1886 (renqianluo) + sunnypatneedi research log 2026-04-28 found that
@@ -300,9 +300,23 @@ class Hyperparameters:
     ttt_weight_decay = float(os.environ.get("TTT_WEIGHT_DECAY", 2.0))
     ttt_beta1 = float(os.environ.get("TTT_BETA1", 0))
     ttt_beta2 = float(os.environ.get("TTT_BETA2", 0.999))
-    ttt_q_lora = bool(int(os.environ.get("TTT_Q_LORA", "0")))
-    ttt_v_lora = bool(int(os.environ.get("TTT_V_LORA", "0")))
+    ttt_mask = os.environ.get("TTT_MASK", "").strip().lower()
+    _ttt_q_default = "1"
+    _ttt_v_default = "1"
+    if ttt_mask in ("", "all", "baseline_all"):
+        pass
+    elif ttt_mask == "no_q":
+        _ttt_q_default = "0"
+    elif ttt_mask == "no_v":
+        _ttt_v_default = "0"
+    elif ttt_mask == "no_qv":
+        _ttt_q_default = "0"
+        _ttt_v_default = "0"
+    else:
+        raise ValueError(f"Unsupported TTT_MASK={ttt_mask!r}")
+    ttt_q_lora = bool(int(os.environ.get("TTT_Q_LORA", _ttt_q_default)))
     ttt_k_lora = bool(int(os.environ.get("TTT_K_LORA", "1")))
+    ttt_v_lora = bool(int(os.environ.get("TTT_V_LORA", _ttt_v_default)))
     ttt_mlp_lora = bool(int(os.environ.get("TTT_MLP_LORA", "1")))
     ttt_o_lora = bool(int(os.environ.get("TTT_O_LORA", "1")))
     ttt_optimizer = os.environ.get("TTT_OPTIMIZER", "adam")
@@ -1705,7 +1719,7 @@ class BatchedLinearLoRA(nn.Module):
 class BatchedTTTLoRA(nn.Module):
     def __init__(
         self, bsz, model, rank,
-        q_lora=True, v_lora=True, k_lora=True, mlp_lora=True, o_lora=True,
+        q_lora=True, k_lora=True, v_lora=True, mlp_lora=True, o_lora=True,
     ):
         super().__init__()
         self.bsz = bsz
@@ -3349,8 +3363,8 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
     t_start = time.perf_counter()
     reusable_lora = BatchedTTTLoRA(
         h.ttt_batch_size, base_model, h.ttt_lora_rank,
-        q_lora=h.ttt_q_lora, v_lora=h.ttt_v_lora,
-        k_lora=h.ttt_k_lora, mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+        q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+        mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
     ).to(device)
 
     def _build_opt(lora):
@@ -3393,8 +3407,8 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
         else:
             cur_lora = BatchedTTTLoRA(
                 bsz, base_model, h.ttt_lora_rank,
-                q_lora=h.ttt_q_lora, v_lora=h.ttt_v_lora,
-                k_lora=h.ttt_k_lora, mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+                q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+                mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
             ).to(device)
             cur_opt = _build_opt(cur_lora)
         pred_lens = [doc_len - 1 for _, doc_len in batch]
@@ -3565,8 +3579,8 @@ def eval_val_ttt_phased(h, base_model, device, val_data, forward_ttt_train):
                     p.requires_grad_(False)
                 reusable_lora = BatchedTTTLoRA(
                     h.ttt_batch_size, base_model, h.ttt_lora_rank,
-                    q_lora=h.ttt_q_lora, v_lora=h.ttt_v_lora,
-                    k_lora=h.ttt_k_lora, mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+                    q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+                    mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
                 ).to(device)
                 reusable_opt = _build_opt(reusable_lora)
                 current_phase += 1
@@ -3950,8 +3964,8 @@ def train_and_eval(h, device):
         for bsz in warmup_bszes:
             wl = BatchedTTTLoRA(
                 bsz, ttt_model, h.ttt_lora_rank,
-                q_lora=h.ttt_q_lora, v_lora=h.ttt_v_lora,
-                k_lora=h.ttt_k_lora, mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
+                q_lora=h.ttt_q_lora, k_lora=h.ttt_k_lora, v_lora=h.ttt_v_lora,
+                mlp_lora=h.ttt_mlp_lora, o_lora=h.ttt_o_lora,
             ).to(device)
             wo = torch.optim.AdamW(
                 wl.parameters(),
